@@ -407,7 +407,7 @@ footer.foot b { font-weight: 600; color: var(--ink); }
 </footer>
 
 <script>
-const VERSION = 'v1.4.2';
+const VERSION = 'v1.4.3';
 const DPI = 300;
 
 // 書体の候補。family は canvas に渡す font-family（先頭がない環境では後ろに順に代わる）。
@@ -989,6 +989,7 @@ async function makeZip(files) {
     const local = new DataView(new ArrayBuffer(30));
     local.setUint32(0, 0x04034b50, true);
     local.setUint16(4, 20, true);
+    local.setUint16(6, 0x0800, true);
     local.setUint16(12, 33, true);
     local.setUint32(14, crc, true);
     local.setUint32(18, blob.size, true);
@@ -999,6 +1000,7 @@ async function makeZip(files) {
     entry.setUint32(0, 0x02014b50, true);
     entry.setUint16(4, 20, true);
     entry.setUint16(6, 20, true);
+    entry.setUint16(8, 0x0800, true);
     entry.setUint16(14, 33, true);
     entry.setUint32(16, crc, true);
     entry.setUint32(20, blob.size, true);
@@ -1080,6 +1082,24 @@ async function artworkPng({ blob, img }) {
   return canvasToBlob(canvas, 'image/png');
 }
 
+function projectGuide(prefix) {
+  return new Blob([`<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>カレンダーを編集する</title>
+<style>
+  body { max-width: 36rem; margin: 3rem auto; padding: 0 1.25rem; font: 1rem/1.7 system-ui, sans-serif; }
+  a { display: inline-block; padding: .65rem 1rem; border-radius: .5rem; background: #086784; color: white; }
+</style>
+<main>
+  <h1>カレンダーを編集する</h1>
+  <p><a href="https://maximaworks18-source.github.io/o-calendar-maker/">O/ Calendar Makerを開く</a></p>
+  <p>ZIPを展開し、サイト上部の「編集データを開く」から、同梱の <strong>${prefix}_calendar.ocalendar</strong> を選んでください。</p>
+</main>
+</html>`], { type: 'text/html;charset=utf-8' });
+}
+
 async function exportBundle() {
   const main = document.querySelector('main');
   const status = $('status');
@@ -1092,7 +1112,7 @@ async function exportBundle() {
     const prefix = calendarMonthCode(year, month);
     const layers = { ...state.layers };
     const canvas = document.createElement('canvas');
-    const files = [];
+    const files = [{ name: 'カレンダーを編集する.html', blob: projectGuide(prefix) }];
     for (const format of Object.keys(FORMATS)) {
       const { W, H } = outSize(format);
       canvas.width = W;
