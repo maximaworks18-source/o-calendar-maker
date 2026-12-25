@@ -276,6 +276,7 @@ footer.foot b { font-weight: 600; color: var(--ink); }
         <button class="remove" hidden>外す</button>
       </div>
       <p class="hint" id="imageHint" style="margin-top:8px">1枚だけなら「裏」に入れます。プレビューへのドロップでも入れられます。背景を透過したPNGがおすすめです。</p>
+      <button type="button" id="placementToggle" aria-expanded="false" hidden></button>
       <div id="imageControls" hidden>
         <label class="field">大きさ <output id="sizeOut">100%</output>
           <input type="range" id="size" min="10" max="300" value="100">
@@ -354,6 +355,11 @@ footer.foot b { font-weight: 600; color: var(--ink); }
         </div>
       </div>
       <button class="primary" id="export"></button>
+      <button type="button" id="exportAllPng" style="margin-top:8px">全サイズをPNGで保存（ZIP）</button>
+      <div class="row wrap" style="margin-top:8px">
+        <button type="button" id="saveProject">編集データを書き出す</button>
+        <label class="file-btn"><input id="openProject" type="file" accept=".ocalendar,.json" disabled><span>編集データを開く</span></label>
+      </div>
       <p class="status" id="status" aria-live="polite"></p>
     </section>
   </aside>
@@ -366,7 +372,7 @@ footer.foot b { font-weight: 600; color: var(--ink); }
 </footer>
 
 <script>
-const VERSION = 'v1.3.1';
+const VERSION = 'v1.4.0';
 const DPI = 300;
 
 // 書体の候補。family は canvas に渡す font-family（先頭がない環境では後ろに順に代わる）。
@@ -559,6 +565,7 @@ if (start.getDate() > 15) start.setMonth(start.getMonth() + 1, 1);
 const firstRecommend = RECOMMEND[start.getMonth() + 1][0];
 
 const state = {
+  placementLocked: false,
   year: start.getFullYear(),
   month: start.getMonth() + 1,
   format: 'wallpaper',
@@ -933,6 +940,49 @@ function crc32(bytes) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
+async function zipPngs(files) {
+  const parts = [];
+  const directory = [];
+  const encoder = new TextEncoder();
+  let offset = 0;
+  let directorySize = 0;
+  for (const { name, blob } of files) {
+    const filename = encoder.encode(name);
+    const crc = crc32(new Uint8Array(await blob.arrayBuffer()));
+    // PNGは圧縮済みなので、ZIPには無圧縮で格納する。
+    const local = new DataView(new ArrayBuffer(30));
+    local.setUint32(0, 0x04034b50, true);
+    local.setUint16(4, 20, true);
+    local.setUint16(12, 33, true);
+    local.setUint32(14, crc, true);
+    local.setUint32(18, blob.size, true);
+    local.setUint32(22, blob.size, true);
+    local.setUint16(26, filename.length, true);
+
+    const entry = new DataView(new ArrayBuffer(46));
+    entry.setUint32(0, 0x02014b50, true);
+    entry.setUint16(4, 20, true);
+    entry.setUint16(6, 20, true);
+    entry.setUint16(14, 33, true);
+    entry.setUint32(16, crc, true);
+    entry.setUint32(20, blob.size, true);
+    entry.setUint32(24, blob.size, true);
+    entry.setUint16(28, filename.length, true);
+    entry.setUint32(42, offset, true);
+    parts.push(local.buffer, filename, blob);
+    directory.push(entry.buffer, filename);
+    offset += local.byteLength + filename.length + blob.size;
+    directorySize += entry.byteLength + filename.length;
+  }
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, files.length, true);
+  end.setUint16(10, files.length, true);
+  end.setUint32(12, directorySize, true);
+  end.setUint32(16, offset, true);
+  return new Blob([...parts, ...directory, end.buffer], { type: 'application/zip' });
+}
+
 // PNG に解像度（pHYs チャンク）を書き込む。ブラウザの書き出しは解像度なし（72dpi扱い）になるため
 async function withPngDpi(blob, dpi) {
   const src = new Uint8Array(await blob.arrayBuffer());
@@ -980,6 +1030,40 @@ function makePdf(jpeg, pxW, pxH, ptW, ptH) {
   return new Blob(parts, { type: 'application/pdf' });
 }
 
+async function exportPng(canvas, format) {
+  const png = await canvasToBlob(canvas, 'image/png');
+  return format === 'wallpaper' ? png : withPngDpi(png, DPI);
+}
+
+async function exportAllPng() {
+  const main = document.querySelector('main');
+  const status = $('status');
+  main.inert = true;
+  status.className = 'status';
+  status.textContent = '全サイズを書き出し中…';
+  try {
+    await fontsReady();
+    const ym = `${state.year}-${String(state.month).padStart(2, '0')}`;
+    const canvas = document.createElement('canvas');
+    const files = [];
+    for (const format of Object.keys(FORMATS)) {
+      const { W, H } = outSize(format);
+      canvas.width = W;
+      canvas.height = H;
+      draw(canvas.getContext('2d'), W, H);
+      const size = format === 'wallpaper' ? `${W}x${H}` : format;
+      files.push({ name: `calendar_${ym}_${size}.png`, blob: await exportPng(canvas, format) });
+    }
+    deliver(await zipPngs(files), `calendar_${ym}_all-sizes.zip`);
+    rememberCredit();
+  } catch (err) {
+    console.error(err);
+    showError('全サイズを書き出せませんでした。');
+  } finally {
+    main.inert = false;
+  }
+}
+
 async function exportCurrent() {
   const btn = $('export');
   const status = $('status');
@@ -998,8 +1082,7 @@ async function exportCurrent() {
     const name = `calendar_${ym}_${fmt === 'wallpaper' ? `${W}x${H}` : fmt}`;
     if (state.fileType === 'png') {
       // 印刷サイズは300dpiを書き込み、開いたアプリで紙のサイズどおりになるようにする
-      const png = await canvasToBlob(c, 'image/png');
-      deliver(fmt === 'wallpaper' ? png : await withPngDpi(png, DPI), `${name}.png`);
+      deliver(await exportPng(c, fmt), `${name}.png`);
     } else {
       const jpeg = new Uint8Array(await (await canvasToBlob(c, 'image/jpeg', 0.95)).arrayBuffer());
       // 待受には紙のサイズがないので、印刷と同じ300dpi相当の大きさのページにする
@@ -1143,34 +1226,38 @@ function refreshFonts() {
 
 // layer は 'back' か 'front'。すでに画像があれば差し替える。
 // 位置と大きさは、まだ1枚も入っていないときだけ決め、あとは保ったままにする
-function loadImageFile(file, layer, { persist = true } = {}) {
-  if (!file) return Promise.resolve();
-  const label = file.name || '保存していた画像';
-  if (!file.type.startsWith('image/')) {
-    showError(`画像ファイルではありません（${label}）`);
-    return Promise.resolve();
-  }
-  return new Promise(resolve => {
-    const url = URL.createObjectURL(file);
+function decodeImage(blob) {
+  if (!blob.type.startsWith('image/')) return Promise.reject(new Error('画像ファイルではありません。'));
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
     const img = new Image();
-    img.onload = () => {
-      const old = state.layers[layer];
-      if (old) URL.revokeObjectURL(old.url);
-      state.layers[layer] = { img, url };
-      if (!state.place) state.place = defaultPlace();
-      if (persist) storeImage(layer, file);
-      $('status').textContent = '';
-      syncImageUi();
-      render();
-      resolve();
-    };
+    img.onload = () => resolve({ img, url, blob });
     img.onerror = () => {
       URL.revokeObjectURL(url);
-      showError(`画像を読み込めませんでした。このブラウザが対応していない形式の可能性があります（${label}）`);
-      resolve();
+      reject(new Error('画像を読み込めませんでした。'));
     };
     img.src = url;
   });
+}
+
+function setImageLayer(layer, image) {
+  const old = state.layers[layer];
+  if (old) URL.revokeObjectURL(old.url);
+  state.layers[layer] = image;
+}
+
+async function loadImageFile(file, layer, { persist = true } = {}) {
+  if (!file) return;
+  try {
+    setImageLayer(layer, await decodeImage(file));
+    if (!state.place) state.place = defaultPlace();
+    if (persist) storeImage(layer, file);
+    $('status').textContent = '';
+    syncImageUi();
+    render();
+  } catch (err) {
+    showError(`${err.message}（${file.name || '保存していた画像'}）`);
+  }
 }
 
 // プレビューへのドロップ先。空いている方へ入れ、両方あれば裏を差し替える
@@ -1192,7 +1279,10 @@ function removeImage(layer) {
   state.layers[layer] = null;
   storeImage(layer, null);
   // 両方なくなったら配置も忘れる。次に入れた画像で決め直す
-  if (!hasImage()) state.place = null;
+  if (!hasImage()) {
+    state.place = null;
+    state.placementLocked = false;
+  }
   syncImageUi();
   render();
 }
@@ -1202,7 +1292,7 @@ function removeImage(layer) {
 // 色・文字・配置などは localStorage、画像は IndexedDB に入れる。
 // どちらもこのブラウザの中だけ。使えない環境（プライベートモードなど）では保存せずに動く
 const WORK_KEY = 'o-calendar-maker:work';
-const WORK_FIELDS = ['colors', 'tab', 'format', 'device', 'fileType', 'credit', 'handle', 'weekendColors', 'place', 'weekStart', 'weekLabel', 'fonts', 'fontTune'];
+const WORK_FIELDS = ['colors', 'tab', 'format', 'device', 'fileType', 'credit', 'handle', 'weekendColors', 'place', 'weekStart', 'weekLabel', 'fonts', 'fontTune', 'placementLocked'];
 
 let saveTimer = 0;
 function scheduleSave() {
@@ -1374,7 +1464,7 @@ const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
 
 canvas.addEventListener('pointerdown', e => {
-  if (!hasImage()) return;
+  if (!hasImage() || state.placementLocked) return;
   canvas.setPointerCapture(e.pointerId);
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   gesture = startGesture();
@@ -1382,7 +1472,7 @@ canvas.addEventListener('pointerdown', e => {
 });
 
 canvas.addEventListener('pointermove', e => {
-  if (!pointers.has(e.pointerId) || !gesture) return;
+  if (state.placementLocked || !pointers.has(e.pointerId) || !gesture) return;
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   // 画面上の1pxが「幅を1とした割合」でいくつになるか
   const perPx = 1 / canvas.getBoundingClientRect().width;
@@ -1413,7 +1503,7 @@ canvas.addEventListener('pointercancel', endPointer);
 
 // 普通のスクロールはページに任せる。Macのトラックパッドのピンチ（ctrlKey 付きで届く）だけ拡大縮小にする
 canvas.addEventListener('wheel', e => {
-  if (!hasImage() || !e.ctrlKey) return;
+  if (!hasImage() || state.placementLocked || !e.ctrlKey) return;
   e.preventDefault();
   const p = state.place;
   setScale({ ...p }, p.s * Math.exp(-e.deltaY * 0.0015), p);
@@ -1444,10 +1534,15 @@ function syncImageUi() {
     row.querySelector('.file-btn span').textContent = layer ? '差し替え' : '選ぶ';
     row.querySelector('.remove').hidden = !layer;
   });
-  $('imageControls').hidden = !has;
+  const editable = has && !state.placementLocked;
+  const toggle = $('placementToggle');
+  toggle.hidden = !has;
+  toggle.textContent = editable ? '配置を固定' : 'イラストの配置を編集';
+  toggle.setAttribute('aria-expanded', String(editable));
+  $('imageControls').hidden = !editable;
   $('imageHint').hidden = has;
-  canvas.classList.toggle('movable', has);
-  canvas.style.touchAction = has ? 'none' : 'auto';
+  canvas.classList.toggle('movable', editable);
+  canvas.style.touchAction = editable ? 'none' : 'auto';
   if (has) syncSizeSlider();
 }
 
@@ -1681,15 +1776,15 @@ function onMonthChange() {
 function applySavedWork(saved) {
   const isHex = v => typeof v === 'string' && /^#[0-9a-f]{6}$/i.test(v);
   if (saved.colors && isHex(saved.colors.bg) && isHex(saved.colors.base)) state.colors = { bg: saved.colors.bg, base: saved.colors.base };
-  if (saved.tab === 'recommend' || PRESETS[saved.tab]) state.tab = saved.tab;
-  if (FORMATS[saved.format]) state.format = saved.format;
+  if (saved.tab === 'recommend' || Object.hasOwn(PRESETS, saved.tab)) state.tab = saved.tab;
+  if (Object.hasOwn(FORMATS, saved.format)) state.format = saved.format;
   if (DEVICES.some(d => d.id === saved.device)) state.device = saved.device;
   if (saved.fileType === 'png' || saved.fileType === 'pdf') state.fileType = saved.fileType;
   if (typeof saved.credit === 'string') state.credit = saved.credit;
   if (typeof saved.handle === 'string') state.handle = saved.handle;
   state.weekendColors = saved.weekendColors === true;
   if (saved.weekStart === 0 || saved.weekStart === 1) state.weekStart = saved.weekStart;
-  if (WEEK_LABELS[saved.weekLabel]) state.weekLabel = saved.weekLabel;
+  if (Object.hasOwn(WEEK_LABELS, saved.weekLabel)) state.weekLabel = saved.weekLabel;
   if (saved.fonts && typeof saved.fonts.num === 'string' && typeof saved.fonts.credit === 'string') {
     state.fonts = { num: saved.fonts.num, credit: saved.fonts.credit };
   }
@@ -1697,8 +1792,113 @@ function applySavedWork(saved) {
     const t = saved.fontTune?.[kind];
     if (t && Number.isFinite(t.size) && Number.isFinite(t.spacing)) state.fontTune[kind] = { size: t.size, spacing: t.spacing };
   }
+  state.placementLocked = saved.placementLocked === true;
   const p = saved.place;
-  if (p && [p.x, p.y, p.s].every(Number.isFinite)) state.place = { x: p.x, y: p.y, s: p.s };
+  if (p && p.s > 0 && [p.x, p.y, p.s].every(Number.isFinite)) state.place = { x: p.x, y: p.y, s: p.s };
+}
+
+const PROJECT_TYPE = 'o-calendar-maker';
+const PROJECT_LAYERS = ['back', 'front'];
+
+function imageDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function exportProject() {
+  const button = $('saveProject');
+  button.disabled = true;
+  try {
+    const work = structuredClone(Object.fromEntries(WORK_FIELDS.map(key => [key, state[key]])));
+    const { year, month } = state;
+    const snapshots = PROJECT_LAYERS.map(layer => state.layers[layer]?.blob);
+    const images = {};
+    for (const [index, layer] of PROJECT_LAYERS.entries()) {
+      if (snapshots[index]) images[layer] = await imageDataUrl(snapshots[index]);
+    }
+    const project = { type: PROJECT_TYPE, version: 1, year, month, work, images };
+    const name = `O-Calendar-${year}-${String(month).padStart(2, '0')}.ocalendar`;
+    deliver(new Blob([JSON.stringify(project)], { type: 'application/json' }), name);
+  } catch (err) {
+    showError('編集データを書き出せませんでした。');
+    console.warn(err);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function importProject(file) {
+  const images = {};
+  const main = document.querySelector('main');
+  main.inert = true;
+  try {
+    const project = JSON.parse(await file.text());
+    if (project?.type !== PROJECT_TYPE || project.version !== 1 ||
+        !project.work || !project.images || !Number.isInteger(project.year) ||
+        project.year < 1 || project.year > 9999 || !Number.isInteger(project.month) ||
+        project.month < 1 || project.month > 12) {
+      throw new Error('未対応の編集データです。');
+    }
+    for (const layer of PROJECT_LAYERS) {
+      const data = project.images[layer];
+      if (data === undefined) continue;
+      if (typeof data !== 'string' || !/^data:image\/[\w.+-]+;base64,/i.test(data)) {
+        throw new Error('編集データの画像形式が正しくありません。');
+      }
+      images[layer] = await decodeImage(await (await fetch(data)).blob());
+    }
+
+    if (!confirm('現在の作業を、選んだ編集データに置き換えますか？')) return;
+    for (const layer of PROJECT_LAYERS) {
+      setImageLayer(layer, images[layer] || null);
+      delete images[layer];
+    }
+    state.place = null;
+    applySavedWork(project.work);
+    state.year = project.year;
+    state.month = project.month;
+    state.placementLocked = hasImage();
+    if (hasImage() && !state.place) state.place = defaultPlace();
+
+    try {
+      await imageStore('readwrite', store => {
+        for (const layer of PROJECT_LAYERS) {
+          const image = state.layers[layer];
+          if (image) store.put(image.blob, layer);
+          else store.delete(layer);
+        }
+      });
+    } catch (err) {
+      console.warn('編集データの画像をブラウザに保存できませんでした', err);
+    }
+
+    $('device').value = state.device;
+    $('weekendColors').checked = state.weekendColors;
+    $('credit').value = state.credit;
+    $('handle').value = state.handle;
+    renderTabs();
+    renderPalette();
+    syncColorUi();
+    syncWeekUi();
+    syncTuneUi();
+    syncFormatUi();
+    syncImageUi();
+    onMonthChange();
+    renderFontSelects();
+    refreshFonts();
+    $('status').className = 'status';
+    $('status').textContent = '編集データを開きました。';
+  } catch (err) {
+    showError('編集データを開けませんでした。');
+    console.warn(err);
+  } finally {
+    for (const image of Object.values(images)) URL.revokeObjectURL(image.url);
+    main.inert = false;
+  }
 }
 
 function init() {
@@ -1801,6 +2001,18 @@ function init() {
     syncFormatUi();
   }));
   $('export').addEventListener('click', exportCurrent);
+  $('exportAllPng').addEventListener('click', exportAllPng);
+  $('placementToggle').addEventListener('click', () => {
+    state.placementLocked = !state.placementLocked;
+    syncImageUi();
+    scheduleSave();
+  });
+  $('saveProject').addEventListener('click', exportProject);
+  $('openProject').addEventListener('change', async e => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (file) await importProject(file);
+  });
 
   const drop = $('drop');
   drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('dragover'); });
@@ -1889,6 +2101,7 @@ function init() {
     // 画像が戻らなかったときは、保存していた配置も捨てる（次に入れる画像で決め直す）
     if (!hasImage()) state.place = null;
     syncImageUi();
+    $('openProject').disabled = false;
     render();
   });
 }
