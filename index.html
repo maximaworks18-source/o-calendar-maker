@@ -251,7 +251,7 @@ footer.foot b { font-weight: 600; color: var(--ink); }
   <section class="output-bar" aria-label="保存と読み込み">
     <div class="output-actions">
       <button type="button" class="primary" id="export"></button>
-      <button type="button" id="exportAllPng">全サイズをPNGで保存（ZIP）</button>
+      <button type="button" id="exportBundle">一括保存（ZIP）</button>
       <button type="button" id="saveProject">編集データを書き出す</button>
       <label class="file-btn"><input id="openProject" type="file" accept=".ocalendar,.json" disabled><span>編集データを開く</span></label>
     </div>
@@ -407,7 +407,7 @@ footer.foot b { font-weight: 600; color: var(--ink); }
 </footer>
 
 <script>
-const VERSION = 'v1.4.1';
+const VERSION = 'v1.4.2';
 const DPI = 300;
 
 // 書体の候補。family は canvas に渡す font-family（先頭がない環境では後ろに順に代わる）。
@@ -976,7 +976,7 @@ function crc32(bytes) {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-async function zipPngs(files) {
+async function makeZip(files) {
   const parts = [];
   const directory = [];
   const encoder = new TextEncoder();
@@ -985,7 +985,7 @@ async function zipPngs(files) {
   for (const { name, blob } of files) {
     const filename = encoder.encode(name);
     const crc = crc32(new Uint8Array(await blob.arrayBuffer()));
-    // PNGは圧縮済みなので、ZIPには無圧縮で格納する。
+    // PNGが大半なので、ZIPには無圧縮で格納する。
     const local = new DataView(new ArrayBuffer(30));
     local.setUint32(0, 0x04034b50, true);
     local.setUint16(4, 20, true);
@@ -1071,15 +1071,26 @@ async function exportPng(canvas, format) {
   return format === 'wallpaper' ? png : withPngDpi(png, DPI);
 }
 
-async function exportAllPng() {
+async function artworkPng({ blob, img }) {
+  if (blob.type === 'image/png') return blob;
+  const canvas = document.createElement('canvas');
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  canvas.getContext('2d').drawImage(img, 0, 0);
+  return canvasToBlob(canvas, 'image/png');
+}
+
+async function exportBundle() {
   const main = document.querySelector('main');
   const status = $('status');
   main.inert = true;
   status.className = 'status';
-  status.textContent = '全サイズを書き出し中…';
+  status.textContent = '一括保存の準備中…';
   try {
     await fontsReady();
-    const ym = `${state.year}-${String(state.month).padStart(2, '0')}`;
+    const { year, month } = state;
+    const prefix = calendarMonthCode(year, month);
+    const layers = { ...state.layers };
     const canvas = document.createElement('canvas');
     const files = [];
     for (const format of Object.keys(FORMATS)) {
@@ -1087,14 +1098,20 @@ async function exportAllPng() {
       canvas.width = W;
       canvas.height = H;
       draw(canvas.getContext('2d'), W, H);
-      const size = format === 'wallpaper' ? `${W}x${H}` : format;
-      files.push({ name: `calendar_${ym}_${size}.png`, blob: await exportPng(canvas, format) });
+      const size = format === 'wallpaper' ? `wallpaper_${W}x${H}` : format;
+      files.push({ name: `${prefix}_${size}.png`, blob: await exportPng(canvas, format) });
     }
-    deliver(await zipPngs(files), `calendar_${ym}_all-sizes.zip`);
+    files.push({ name: `${prefix}_calendar.ocalendar`, blob: await makeProject(layers) });
+    for (const layer of PROJECT_LAYERS) {
+      if (layers[layer]) {
+        files.push({ name: `artwork/${prefix}_artwork_${layer}.png`, blob: await artworkPng(layers[layer]) });
+      }
+    }
+    deliver(await makeZip(files), `${prefix}_calendar.zip`);
     rememberCredit();
   } catch (err) {
     console.error(err);
-    showError('全サイズを書き出せませんでした。');
+    showError('一括保存できませんでした。');
   } finally {
     main.inert = false;
   }
@@ -1114,8 +1131,8 @@ async function exportCurrent() {
     c.width = W;
     c.height = H;
     draw(c.getContext('2d'), W, H);
-    const ym = `${state.year}-${String(state.month).padStart(2, '0')}`;
-    const name = `calendar_${ym}_${fmt === 'wallpaper' ? `${W}x${H}` : fmt}`;
+    const prefix = calendarMonthCode(state.year, state.month);
+    const name = `${prefix}_${fmt === 'wallpaper' ? `wallpaper_${W}x${H}` : fmt}`;
     if (state.fileType === 'png') {
       // 印刷サイズは300dpiを書き込み、開いたアプリで紙のサイズどおりになるようにする
       deliver(await exportPng(c, fmt), `${name}.png`);
@@ -1836,6 +1853,10 @@ function applySavedWork(saved) {
 const PROJECT_TYPE = 'o-calendar-maker';
 const PROJECT_LAYERS = ['back', 'front'];
 
+function calendarMonthCode(year, month) {
+  return String(year).slice(-2).padStart(2, '0') + String(month).padStart(2, '0');
+}
+
 function imageDataUrl(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -1845,20 +1866,24 @@ function imageDataUrl(blob) {
   });
 }
 
+async function makeProject(layers) {
+  const work = structuredClone(Object.fromEntries(WORK_FIELDS.map(key => [key, state[key]])));
+  const { year, month } = state;
+  const images = {};
+  for (const layer of PROJECT_LAYERS) {
+    if (layers[layer]) images[layer] = await imageDataUrl(layers[layer].blob);
+  }
+  const project = { type: PROJECT_TYPE, version: 1, year, month, work, images };
+  return new Blob([JSON.stringify(project)], { type: 'application/json' });
+}
+
 async function exportProject() {
   const button = $('saveProject');
   button.disabled = true;
   try {
-    const work = structuredClone(Object.fromEntries(WORK_FIELDS.map(key => [key, state[key]])));
     const { year, month } = state;
-    const snapshots = PROJECT_LAYERS.map(layer => state.layers[layer]?.blob);
-    const images = {};
-    for (const [index, layer] of PROJECT_LAYERS.entries()) {
-      if (snapshots[index]) images[layer] = await imageDataUrl(snapshots[index]);
-    }
-    const project = { type: PROJECT_TYPE, version: 1, year, month, work, images };
-    const name = `O-Calendar-${year}-${String(month).padStart(2, '0')}.ocalendar`;
-    deliver(new Blob([JSON.stringify(project)], { type: 'application/json' }), name);
+    const name = `${calendarMonthCode(year, month)}_calendar.ocalendar`;
+    deliver(await makeProject({ ...state.layers }), name);
   } catch (err) {
     showError('編集データを書き出せませんでした。');
     console.warn(err);
@@ -2037,7 +2062,7 @@ function init() {
     syncFormatUi();
   }));
   $('export').addEventListener('click', exportCurrent);
-  $('exportAllPng').addEventListener('click', exportAllPng);
+  $('exportBundle').addEventListener('click', exportBundle);
   $('placementToggle').addEventListener('click', () => {
     state.placementLocked = !state.placementLocked;
     syncImageUi();
